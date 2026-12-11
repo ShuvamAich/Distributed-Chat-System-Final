@@ -43,7 +43,6 @@ class ChatClient:
         self.logger = SystemLogger(self.my_ip, "CLIENT")
         self.server_ip = server_ip
         self._server_port = server_port or TCP_PORT
-        self._explicit_server = bool(server_ip)  # user pinned a server with --server
         self.server_socket = None
         self.joined = False
         self._reconnecting = False
@@ -121,6 +120,11 @@ class ChatClient:
     def _discover_and_connect(self):
         listen_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass  # not supported on this platform (e.g. Windows)
         listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         listen_socket.bind(("0.0.0.0", BROADCAST_PORT))
         listen_socket.settimeout(2.0)
@@ -276,11 +280,15 @@ class ChatClient:
             print(f"  {CYAN}{tag} {username}: {text}{RESET}")
 
     def _reconnect(self):
-        """Keep retrying until we rejoin a server (the crashed one or a new one).
+        """Keep retrying until we rejoin a server — the crashed one if it comes
+        back, otherwise ANY other live server in the mesh.
 
-        In discovery mode we re-run discovery each round so we can rejoin ANY live
-        server, not just the one that crashed. A guard prevents overlapping loops
-        when both the receive loop and a failed send trigger a reconnect at once.
+        Each round: try the last-known server first (fast path for a quick
+        restart), then fall back to discovery so a client whose server crashed
+        fails over to a surviving server on another machine. Messages buffered
+        meanwhile flush on JOIN_APPROVED, and the marker catches us up even on a
+        different server. A guard prevents overlapping loops when both the
+        receive loop and a failed send trigger a reconnect at once.
         """
         with self._lock:
             if self._reconnecting:
@@ -291,13 +299,17 @@ class ChatClient:
                 time.sleep(RECONNECT_INTERVAL)
                 if not self._running or self.joined:
                     return
-                if self._explicit_server:
-                    connected = self._connect_to_server(self.server_ip, self._server_port)
-                else:
-                    connected = self._discover_and_connect()
-                if connected:
-                    return  # the receive loop now owns the socket and will
-                            # re-trigger reconnect if it drops again
+                # 1) Fast path: the same server may have just restarted.
+                if self.server_ip and self._connect_to_server(self.server_ip,
+                                                               self._server_port):
+                    return
+                if not self._running or self.joined:
+                    return
+                # 2) Fail over: discover ANY live server in the mesh.
+                if self._discover_and_connect():
+                    return
+                # the receive loop now owns the socket on success and will
+                # re-trigger reconnect if it drops again
         finally:
             with self._lock:
                 self._reconnecting = False

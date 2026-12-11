@@ -104,6 +104,11 @@ class DiscoveryService:
         """Listen for broadcast announcements (like broadcastlistener.py)."""
         listen_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            try:
+                listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+            except OSError:
+                pass  # not supported on this platform (e.g. Windows)
         listen_socket.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         listen_socket.bind(("0.0.0.0", BROADCAST_PORT))
         listen_socket.settimeout(1.0)
