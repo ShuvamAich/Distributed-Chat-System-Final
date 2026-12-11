@@ -43,8 +43,10 @@ class ChatClient:
         self.logger = SystemLogger(self.my_ip, "CLIENT")
         self.server_ip = server_ip
         self._server_port = server_port or TCP_PORT
+        self._explicit_server = bool(server_ip)  # user pinned a server with --server
         self.server_socket = None
         self.joined = False
+        self._reconnecting = False
         self.leader_ip = None
 
         self.marker = {}            # origin_id -> highest counter seen (last-seen marker)
@@ -63,7 +65,8 @@ class ChatClient:
         threading.Thread(target=self._reorder_loop, daemon=True).start()
 
         if self.server_ip:
-            self._connect_to_server(self.server_ip, self._server_port)
+            if not self._connect_to_server(self.server_ip, self._server_port):
+                threading.Thread(target=self._reconnect, daemon=True).start()
         else:
             self.logger.discovery("Listening for server broadcasts...")
             threading.Thread(target=self._discover_and_connect, daemon=True).start()
@@ -141,9 +144,10 @@ class ChatClient:
                         server_ip = msg.get("ip", addr[0])
                         server_port = msg.get("tcp_port") or TCP_PORT
                         self.logger.discovery(f"Found server: {server_ip}:{server_port}")
-                        listen_socket.close()
-                        self._connect_to_server(server_ip, server_port)
-                        return
+                        if self._connect_to_server(server_ip, server_port):
+                            listen_socket.close()
+                            return True
+                        # Connect failed (server may be mid-restart) — keep probing.
             except socket.timeout:
                 send_probe()
                 continue
@@ -152,6 +156,7 @@ class ChatClient:
                     self.logger.fault(f"Discovery error: {e}")
                 break
         listen_socket.close()
+        return False
 
     def _connect_to_server(self, server_ip, port=None):
         port = port or TCP_PORT
@@ -175,6 +180,7 @@ class ChatClient:
             }).encode())
 
             threading.Thread(target=self._receive_loop, daemon=True).start()
+            return True
         except Exception as e:
             self.logger.fault(f"Connection to {server_ip} failed: {e}")
             try:
@@ -182,8 +188,7 @@ class ChatClient:
             except Exception:
                 pass
             self.server_socket = None
-            if not self.server_ip:
-                threading.Thread(target=self._discover_and_connect, daemon=True).start()
+            return False
 
     def _receive_loop(self):
         while self._running:
@@ -271,12 +276,31 @@ class ChatClient:
             print(f"  {CYAN}{tag} {username}: {text}{RESET}")
 
     def _reconnect(self):
-        time.sleep(RECONNECT_INTERVAL)
-        if self._running and not self.joined:
-            if self.server_ip:
-                self._connect_to_server(self.server_ip, self._server_port)
-            else:
-                self._discover_and_connect()
+        """Keep retrying until we rejoin a server (the crashed one or a new one).
+
+        In discovery mode we re-run discovery each round so we can rejoin ANY live
+        server, not just the one that crashed. A guard prevents overlapping loops
+        when both the receive loop and a failed send trigger a reconnect at once.
+        """
+        with self._lock:
+            if self._reconnecting:
+                return
+            self._reconnecting = True
+        try:
+            while self._running and not self.joined:
+                time.sleep(RECONNECT_INTERVAL)
+                if not self._running or self.joined:
+                    return
+                if self._explicit_server:
+                    connected = self._connect_to_server(self.server_ip, self._server_port)
+                else:
+                    connected = self._discover_and_connect()
+                if connected:
+                    return  # the receive loop now owns the socket and will
+                            # re-trigger reconnect if it drops again
+        finally:
+            with self._lock:
+                self._reconnecting = False
 
     # --- TCP helpers (length-prefixed framing) ---
 
